@@ -4,7 +4,8 @@ Linux port of the WordCraft part of Tools/ac_wc_ec_nachtest.py (same steps and t
 of #1672 (PDF output, cached result after save). Call:
   python3 -I wordcraft.py <wordcraft-cli> <artcraft-fixtures/wordcraft> <out.json> [--work DIR]
 Issues: storytold/wordcraft #1671 (nested fields lost on save), #1672 (DATE/TIME keep their stored result),
-#1643 (second text box of a VML group lost on save), #1174 (legacy form fields lose w:ffData on save).
+#1643 (second text box of a VML group lost on save), #1174 (legacy form fields lose w:ffData on save),
+#10111 (mail merge main document with w:recipientData cannot be saved, DRACO-AC38 23.12.2026).
 known_main = what WordCraft 0.6.1/0.7.0 (Windows x64 releases) did, as in the issues.
 THV-AC04 (17.10.2026): #1672 (fix PR #1679 merged 15.10.) and #1174 are FIXED on main (eae2421 / fd0bb2f); known_main
 starts with "FIXED on `main`" there, so prv_draft.py treats them as already fixed on main.
@@ -155,6 +156,52 @@ def c1174():
 
 ck.check('legacy_form_fields.docx', 'wordcraft#1174', 'legacy form fields (FORMTEXT, FORMCHECKBOX, FORMDROPDOWN) after save',
          '3 of 3 w:ffData kept', 'FIXED on `main` fd0bb2f/eae2421; 0.7.0: 0 of 3 w:ffData', c1174, aspect='save')  # main eae2421, 17.10.2026 THV-AC04
+
+# ---------- #10111 ----------
+def mailmerge(path):
+    """mail merge settings of a .docx: externals, recipientData part (bytes), its relationship and content type"""
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        st = z.read('word/settings.xml').decode('utf-8', 'replace')
+        rels = z.read('word/_rels/settings.xml.rels').decode('utf-8', 'replace') if 'word/_rels/settings.xml.rels' in names else ''
+        ct = z.read('[Content_Types].xml').decode('utf-8', 'replace')
+        mm = re.search(r'<w:mailMerge[ >].*?</w:mailMerge>', st, re.S)
+        ref = re.search(r'<w:recipientData\b[^>]*?\br:id="([^"]+)"', mm.group(0)) if mm else None
+        rel = next((r for r in re.findall(r'<Relationship\b[^>]*>', rels) if ref and 'Id="%s"' % ref.group(1) in r), '')
+        tgt = re.search(r'Target="([^"]+)"', rel)
+        part = ''
+        if tgt:
+            part = tgt.group(1).lstrip('/') if tgt.group(1).startswith('/') else 'word/' + tgt.group(1)
+        return {'mail_merge': bool(mm), 'external': rels.count('TargetMode="External"'), 'part': part if part in names else '',
+                'data': z.read(part) if part in names else None, 'typed': bool(part) and ('PartName="/%s"' % part) in ct}
+
+
+def c10111(name):
+    def fn():
+        src = mailmerge(ck.fx(name))
+        out = os.path.join(W, name[:-5] + '_out.docx')
+        if os.path.exists(out):
+            os.remove(out)
+        rc, so, se = wc(['convert', ck.fx(name), out], 'c10111_' + name[:-5])
+        if not os.path.exists(out):
+            msg = re.sub(r'\s+', ' ', se).strip()[-200:]
+            known = 'only external mail merge sources are preserved' in msg
+            return 'exit %s, no file (%s)' % (rc, msg), 'NOT FIXED' if known else 'CHANGED', {'rc': rc}
+        new = mailmerge(out)
+        same = new['mail_merge'] and new['external'] == src['external'] and new['data'] == src['data'] \
+            and (src['data'] is None or new['typed'])
+        txt = 'saved; w:mailMerge %s, %d of %d external links' % ('kept' if new['mail_merge'] else 'LOST', new['external'], src['external'])
+        if src['data'] is not None:
+            txt += ', recipient data ' + ('byte-identical' if new['data'] == src['data'] else 'LOST' if new['data'] is None else 'CHANGED')
+        return txt, 'FIXED' if same else 'CHANGED', {'rc': rc, 'part': new['part'], 'typed': new['typed']}
+    return fn
+
+
+ck.check('wc_mailmerge_recipientdata.docx', 'wordcraft#10111', 'mail merge main document with a recipient selection after save',
+         'saved, recipient data kept', 'exit 1, no file ("only external mail merge sources are preserved")',
+         c10111('wc_mailmerge_recipientdata.docx'), aspect='save')
+ck.check('wc_mailmerge_external_only.docx', 'wordcraft#10111', 'mail merge main document without a recipient selection after save',
+         'saved, w:mailMerge kept', 'saved, w:mailMerge kept', c10111('wc_mailmerge_external_only.docx'), role='control', aspect='save')
 
 ck.write({'known_main_label': 'WordCraft 0.7.0 / `main` eae2421',
           'known_main_source': 'WordCraft 0.6.1 / 0.7.0 Windows x64 releases (issue reports, ac_wc_ec_nachtest.py); #1672/#1174 main eae2421 (17.10.2026)',
